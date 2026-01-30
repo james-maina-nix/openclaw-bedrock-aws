@@ -1,0 +1,345 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: |
+  OpenClaw on AWS with Amazon Bedrock
+  Deploys OpenClaw with pre-configured inference profile models for Claude Opus/Sonnet.
+  Uses IAM role authentication - no API keys required.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Model Configuration
+        Parameters:
+          - ModelId
+          - FallbackModelId
+          - AWSRegion
+      - Label:
+          default: Instance Configuration
+        Parameters:
+          - InstanceType
+          - KeyPairName
+      - Label:
+          default: Network Configuration
+        Parameters:
+          - VPCId
+          - SubnetId
+          - AllowedCIDR
+
+Parameters:
+  ModelId:
+    Type: String
+    Default: us.anthropic.claude-opus-4-5-20251101-v1:0
+    Description: Primary Bedrock inference profile ID
+    AllowedValues:
+      - us.anthropic.claude-opus-4-5-20251101-v1:0
+      - us.anthropic.claude-sonnet-4-5-20250929-v1:0
+      - us.anthropic.claude-sonnet-4-20250514-v1:0
+      - global.anthropic.claude-opus-4-5-20251101-v1:0
+      - global.anthropic.claude-sonnet-4-5-20250929-v1:0
+      - us.amazon.nova-pro-v1:0
+      - global.amazon.nova-2-lite-v1:0
+
+  FallbackModelId:
+    Type: String
+    Default: us.anthropic.claude-sonnet-4-5-20250929-v1:0
+    Description: Fallback model inference profile ID
+
+  AWSRegion:
+    Type: String
+    Default: us-east-1
+    Description: AWS Region for Bedrock API calls
+    AllowedValues:
+      - us-east-1
+      - us-west-2
+      - eu-west-1
+      - ap-northeast-1
+
+  InstanceType:
+    Type: String
+    Default: t4g.medium
+    Description: EC2 instance type (Graviton ARM recommended for cost savings)
+    AllowedValues:
+      - t4g.small
+      - t4g.medium
+      - t4g.large
+      - t3.small
+      - t3.medium
+      - t3.large
+      - c7g.medium
+      - c7g.large
+
+  KeyPairName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Description: EC2 Key Pair for SSH access (optional, SSM recommended)
+    Default: ''
+
+  VPCId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC for deployment (leave empty for default VPC)
+    Default: ''
+
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: Subnet for EC2 instance (leave empty for default)
+    Default: ''
+
+  AllowedCIDR:
+    Type: String
+    Default: 0.0.0.0/0
+    Description: CIDR block allowed for gateway access (use your IP for security)
+
+Conditions:
+  UseDefaultVPC: !Equals [!Ref VPCId, '']
+  HasKeyPair: !Not [!Equals [!Ref KeyPairName, '']]
+  IsGraviton: !Or
+    - !Equals [!Select [0, !Split ['.', !Ref InstanceType]], 't4g']
+    - !Equals [!Select [0, !Split ['.', !Ref InstanceType]], 'c7g']
+
+Resources:
+  # IAM Role for Bedrock Access
+  OpenClawRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'openclaw-bedrock-${AWS::StackName}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: BedrockInvokePolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                Resource:
+                  - !Sub 'arn:aws:bedrock:${AWSRegion}::foundation-model/anthropic.*'
+                  - !Sub 'arn:aws:bedrock:${AWSRegion}::foundation-model/amazon.*'
+                  - !Sub 'arn:aws:bedrock:${AWSRegion}:${AWS::AccountId}:inference-profile/*'
+              - Effect: Allow
+                Action:
+                  - bedrock:ListFoundationModels
+                  - bedrock:ListInferenceProfiles
+                  - bedrock:GetFoundationModel
+                Resource: '*'
+
+  OpenClawInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref OpenClawRole
+
+  # Security Group
+  OpenClawSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: OpenClaw Gateway Security Group
+      VpcId: !If [UseDefaultVPC, !Ref 'AWS::NoValue', !Ref VPCId]
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 18789
+          ToPort: 18789
+          CidrIp: !Ref AllowedCIDR
+          Description: OpenClaw Gateway
+      Tags:
+        - Key: Name
+          Value: !Sub 'openclaw-${AWS::StackName}'
+
+  # EC2 Instance
+  OpenClawInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !If
+        - IsGraviton
+        - '{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64}}'
+        - '{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}'
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref OpenClawInstanceProfile
+      KeyName: !If [HasKeyPair, !Ref KeyPairName, !Ref 'AWS::NoValue']
+      SecurityGroupIds:
+        - !Ref OpenClawSecurityGroup
+      SubnetId: !If [UseDefaultVPC, !Ref 'AWS::NoValue', !Ref SubnetId]
+      Tags:
+        - Key: Name
+          Value: !Sub 'openclaw-${AWS::StackName}'
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euo pipefail
+
+          # Log all output
+          exec > >(tee /var/log/openclaw-setup.log) 2>&1
+
+          echo "=== OpenClaw Bedrock Setup ==="
+          echo "Model: ${ModelId}"
+          echo "Region: ${AWSRegion}"
+          echo "Instance: ${InstanceType}"
+
+          # Install dependencies
+          dnf update -y
+          dnf install -y nodejs20 npm git
+
+          # Create openclaw user
+          useradd -m -s /bin/bash openclaw || true
+
+          # Install OpenClaw
+          sudo -u openclaw bash << 'OPENCLAW_SETUP'
+          cd ~
+
+          # Install nvm and node
+          curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.0/install.sh | bash
+          export NVM_DIR="$HOME/.nvm"
+          [ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"
+          nvm install 22
+          nvm use 22
+
+          # Install OpenClaw
+          npm install -g openclaw
+
+          # Generate gateway token
+          GATEWAY_TOKEN=$(openssl rand -hex 24)
+
+          # Create OpenClaw config directory
+          mkdir -p ~/.openclaw/agents/main/agent
+          mkdir -p ~/.openclaw/workspace
+
+          # Write OpenClaw configuration with inference profile models
+          cat > ~/.openclaw/openclaw.json << CONFIGEOF
+          {
+            "meta": {
+              "lastTouchedVersion": "2026.1.29",
+              "lastTouchedAt": "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)"
+            },
+            "models": {
+              "providers": {
+                "amazon-bedrock": {
+                  "baseUrl": "https://bedrock-runtime.${AWSRegion}.amazonaws.com",
+                  "api": "bedrock-converse-stream",
+                  "auth": "aws-sdk",
+                  "models": [
+                    {
+                      "id": "${ModelId}",
+                      "name": "Primary Model",
+                      "reasoning": false,
+                      "input": ["text", "image"],
+                      "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+                      "contextWindow": 200000,
+                      "maxTokens": 32000
+                    },
+                    {
+                      "id": "${FallbackModelId}",
+                      "name": "Fallback Model",
+                      "reasoning": false,
+                      "input": ["text", "image"],
+                      "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+                      "contextWindow": 200000,
+                      "maxTokens": 8192
+                    }
+                  ]
+                }
+              }
+            },
+            "agents": {
+              "defaults": {
+                "model": {
+                  "primary": "amazon-bedrock/${ModelId}",
+                  "fallbacks": ["amazon-bedrock/${FallbackModelId}"]
+                },
+                "models": {
+                  "amazon-bedrock/${ModelId}": {},
+                  "amazon-bedrock/${FallbackModelId}": {}
+                },
+                "workspace": "/home/openclaw/.openclaw/workspace",
+                "compaction": {"mode": "safeguard"},
+                "maxConcurrent": 4,
+                "subagents": {"maxConcurrent": 8}
+              }
+            },
+            "gateway": {
+              "port": 18789,
+              "mode": "local",
+              "bind": "0.0.0.0",
+              "auth": {
+                "mode": "token",
+                "token": "$GATEWAY_TOKEN"
+              }
+            }
+          }
+          CONFIGEOF
+
+          # Write environment file
+          cat > ~/.openclaw/.env << ENVEOF
+          # AWS Bedrock Configuration
+          export AWS_REGION=${AWSRegion}
+          export AWS_DEFAULT_REGION=${AWSRegion}
+          export CLAUDE_CODE_USE_BEDROCK=1
+          export CLAUDE_CODE_MAX_OUTPUT_TOKENS=32000
+          export MAX_THINKING_TOKENS=16000
+          ENVEOF
+
+          echo "OpenClaw configuration complete"
+          echo "Gateway Token: $GATEWAY_TOKEN"
+          OPENCLAW_SETUP
+
+          # Create systemd service
+          cat > /etc/systemd/system/openclaw.service << 'SERVICEEOF'
+          [Unit]
+          Description=OpenClaw Gateway
+          After=network.target
+
+          [Service]
+          Type=simple
+          User=openclaw
+          WorkingDirectory=/home/openclaw
+          Environment=HOME=/home/openclaw
+          ExecStart=/bin/bash -c 'source ~/.nvm/nvm.sh && source ~/.openclaw/.env && openclaw gateway'
+          Restart=always
+          RestartSec=10
+
+          [Install]
+          WantedBy=multi-user.target
+          SERVICEEOF
+
+          # Enable and start service
+          systemctl daemon-reload
+          systemctl enable openclaw
+          systemctl start openclaw
+
+          echo "=== OpenClaw Setup Complete ==="
+          echo "Access: http://$(curl -s http://169.254.169.254/latest/meta-data/public-ipv4):18789"
+
+Outputs:
+  InstanceId:
+    Description: EC2 Instance ID
+    Value: !Ref OpenClawInstance
+
+  PublicIP:
+    Description: Public IP Address
+    Value: !GetAtt OpenClawInstance.PublicIp
+
+  GatewayURL:
+    Description: OpenClaw Gateway URL (add ?token=YOUR_TOKEN)
+    Value: !Sub 'http://${OpenClawInstance.PublicIp}:18789'
+
+  SSMCommand:
+    Description: Connect via SSM Session Manager
+    Value: !Sub 'aws ssm start-session --target ${OpenClawInstance}'
+
+  SetupLogCommand:
+    Description: View setup logs
+    Value: !Sub 'aws ssm start-session --target ${OpenClawInstance} --document-name AWS-StartInteractiveCommand --parameters command="cat /var/log/openclaw-setup.log"'
+
+  ModelId:
+    Description: Configured primary model
+    Value: !Ref ModelId
+
+  BedrockRegion:
+    Description: AWS Region for Bedrock API
+    Value: !Ref AWSRegion

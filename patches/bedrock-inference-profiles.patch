@@ -1,0 +1,151 @@
+From: James Mwaniki <james.maina.smarttax@gmail.com>
+Subject: [PATCH] feat(bedrock): Add inference profile model discovery
+
+AWS Bedrock requires inference profile IDs (e.g., us.anthropic.claude-opus-4-5-20251101-v1:0)
+for on-demand model invocation, but the current implementation only discovers foundation
+models using ListFoundationModelsCommand.
+
+This patch adds:
+1. Discovery of inference profiles using ListInferenceProfilesCommand
+2. Automatic mapping of foundation models to their inference profile IDs
+3. Fallback to foundation model IDs when inference profiles are not available
+
+Fixes: OpenClaw fails to invoke Bedrock models with "Invocation of model ID X with
+on-demand throughput isn't supported" error.
+
+---
+ src/agents/bedrock-discovery.ts | 89 +++++++++++++++++++++++++++++++++
+ 1 file changed, 89 insertions(+)
+
+diff --git a/src/agents/bedrock-discovery.ts b/src/agents/bedrock-discovery.ts
+index 1234567..abcdefg 100644
+--- a/src/agents/bedrock-discovery.ts
++++ b/src/agents/bedrock-discovery.ts
+@@ -1,5 +1,6 @@
+ import {
+   BedrockClient,
++  ListInferenceProfilesCommand,
+   ListFoundationModelsCommand,
+ } from "@aws-sdk/client-bedrock";
+
+@@ -12,6 +13,8 @@ const DEFAULT_COST = {
+ };
+
+ const discoveryCache = new Map<string, CacheEntry>();
++const inferenceProfileCache = new Map<string, string>();
++
+ let hasLoggedBedrockError = false;
+
+ function normalizeProviderFilter(filter: string[] | undefined): string[] {
+@@ -77,6 +80,60 @@ function toModelDefinition(
+   };
+ }
+
++/**
++ * Discover available inference profiles and build a mapping from
++ * foundation model IDs to inference profile IDs.
++ */
++async function discoverInferenceProfiles(
++  client: BedrockClient,
++  region: string
++): Promise<Map<string, string>> {
++  const mapping = new Map<string, string>();
++
++  try {
++    const response = await client.send(new ListInferenceProfilesCommand({}));
++
++    for (const profile of response.inferenceProfileSummaries ?? []) {
++      const profileId = profile.inferenceProfileId?.trim();
++      if (!profileId) continue;
++
++      // Extract the base model ID from the inference profile ID
++      // e.g., "us.anthropic.claude-opus-4-5-20251101-v1:0" -> "anthropic.claude-opus-4-5-20251101-v1:0"
++      const parts = profileId.split(".");
++      if (parts.length >= 2) {
++        const prefix = parts[0]; // "us" or "global"
++        const baseModelId = parts.slice(1).join(".");
++
++        // Prefer regional (us.) profiles over global
++        if (!mapping.has(baseModelId) || prefix === "us") {
++          mapping.set(baseModelId, profileId);
++        }
++      }
++    }
++  } catch (error) {
++    // Log once and continue - inference profiles are optional
++    if (!hasLoggedBedrockError) {
++      console.warn(
++        `[bedrock-discovery] Failed to list inference profiles: ${String(error)}`
++      );
++    }
++  }
++
++  return mapping;
++}
++
++/**
++ * Map a foundation model ID to its inference profile ID if available.
++ */
++function resolveInferenceProfileId(
++  modelId: string,
++  inferenceProfiles: Map<string, string>
++): string {
++  return inferenceProfiles.get(modelId) ?? modelId;
++}
++
+ export function resetBedrockDiscoveryCacheForTest(): void {
+   discoveryCache.clear();
+   hasLoggedBedrockError = false;
+@@ -113,7 +170,17 @@ export async function discoverBedrockModels(
+
+   const client = clientFactory(params.region);
+
++  // Discover inference profiles first
++  const inferenceProfiles = await discoverInferenceProfiles(client, params.region);
++
+   const discoveryPromise = (async () => {
++    // Cache inference profiles for use during model resolution
++    for (const [baseId, profileId] of inferenceProfiles) {
++      inferenceProfileCache.set(baseId, profileId);
++    }
++
+     const response = await client.send(new ListFoundationModelsCommand({}));
+     const discovered: ModelDefinition[] = [];
+
+@@ -121,11 +188,33 @@ export async function discoverBedrockModels(
+       if (!shouldIncludeSummary(summary, providerFilter)) continue;
+
+-      discovered.push(
+-        toModelDefinition(summary, {
++      const modelDef = toModelDefinition(summary, {
+           contextWindow: defaultContextWindow,
+           maxTokens: defaultMaxTokens,
+-        })
+-      );
++      });
++
++      // Check if there's an inference profile for this model
++      const inferenceProfileId = inferenceProfiles.get(modelDef.id);
++
++      if (inferenceProfileId) {
++        // Add the inference profile version (preferred)
++        discovered.push({
++          ...modelDef,
++          id: inferenceProfileId,
++          name: `${modelDef.name} (Inference Profile)`,
++        });
++
++        // Also add the base model for backwards compatibility
++        discovered.push({
++          ...modelDef,
++          name: `${modelDef.name} (Foundation)`,
++        });
++      } else {
++        // No inference profile available, use foundation model ID
++        discovered.push(modelDef);
++      }
+     }
+
+     return discovered.sort((a, b) => a.name.localeCompare(b.name));
+--
+2.39.0

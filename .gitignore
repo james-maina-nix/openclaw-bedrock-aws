@@ -1,0 +1,42 @@
+# Environment files with secrets
+.env
+.env.local
+*.env
+
+# AWS credentials
+credentials
+config
+
+# Node modules (if any)
+node_modules/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Editor files
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+
+# Logs
+*.log
+logs/
+
+# Temporary files
+tmp/
+temp/
+*.tmp
+
+# Build outputs
+dist/
+build/
+
+# Test coverage
+coverage/
+
+# Backup files
+*.bak
+*.backup
